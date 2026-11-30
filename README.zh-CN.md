@@ -30,7 +30,8 @@
 
 - **极窄事件拦截掩码（`kCGSessionEventTap`）** — 仅拦截 `scrollWheel`、`otherMouseDown`、`otherMouseUp` 三类事件。正常移动鼠标（`mouseMoved`）、左右键点击、拖拽与打字完全不触发回调（**0 µs 额外延迟**）。
 - **兼容软件 KVM（如 Deskflow）** — 钩子挂载在 `kCGSessionEventTap`（高于 Deskflow 使用的 `kCGHIDEventTap`），光标切至远端设备时不会干扰远端滚轮与侧键。
-- **暂停即彻底卸载钩子** — 暂停 LiteMouse 或关闭全部功能后，立即销毁 `CFMachPort` 并退出独立 RunLoop 线程，彻底释放事件钩子。
+- **暂停即彻底卸载钩子** — 暂停 LiteMouse、关闭全部功能或未检测到外接鼠标时，立即销毁 `CFMachPort` 并退出独立 RunLoop 线程，彻底释放事件钩子；外接鼠标重新接入瞬间自动恢复。
+- **外接键鼠实时点亮指示与无线电量显示（零常驻轮询）** — 通过 IOKit `IONotificationPort` 内核事件实时感知 USB 切换器 / 2.4G 接收器 / 蓝牙键鼠热插拔（仅在设备接入时动态点亮对应图标与电量百分比，均未接入时回退为默认暗态软件图标）；按需短连接读取标准蓝牙电量、罗技 HID++ 2.0（`0x1004`/`0x1000`/`0x1001`/`0x1F20` 及配对型号名）与 Compx 2.4G（`0xFF02`）无线键鼠电量与充电态。
 - **仅作用于有级物理滚轮** — 严格判断 `scrollWheelEventIsContinuous == 0`，开启滚轮方向反转也不会影响触控板或 Magic Mouse。
 - **线性定步进 / 高刷平滑滚动** — 支持彻底剥离 macOS 加速曲线的固定行数线性滚动，以及带亚像素余数累积的指数衰减平滑滚动；帧同步定时器自动匹配主屏刷新率（60Hz / 120Hz / 240Hz），滚动结束立即停表，空闲零唤醒。
 - **侧键前进/后退智能路由** — 按目标应用的 Bundle ID 自动选择最佳方案：
@@ -76,6 +77,7 @@
     ]
   },
   "enabled": true,
+  "menuBarBattery": "both",
   "scroll": {
     "horizontalLines": 3,
     "mode": "linear",
@@ -91,6 +93,7 @@
 | 配置项 | 可选值 | 说明 |
 |---|---|---|
 | `enabled` | `true` / `false` | 总开关；关闭后彻底销毁 `CGEventTap` |
+| `menuBarBattery` | `"both"`、`"mouseOnly"`、`"hidden"` | 菜单栏外设图标与电量百分比显示样式 |
 | `scroll.mode` | `"linear"`、`"smooth"`、`"disabled"` | 线性定步进、帧同步平滑滚动、或关闭滚轮接管 |
 | `scroll.verticalLines` / `horizontalLines` | `1`–`30` | 每格滚轮滚动行数（默认 `4` / `3`） |
 | `scroll.reverseVertical` / `reverseHorizontal` | `true` / `false` | 反转物理鼠标滚轮方向（不影响触控板） |
@@ -147,10 +150,15 @@ LiteMouse/
 │   ├── LiteMouseCore/                        # 纯逻辑核心库（可独立单测）
 │   │   ├── Config.swift                      # 配置模型与 ~/.config/litemouse 读写
 │   │   ├── ScrollPhysics.swift               # 线性步进计算与指数衰减平滑滚动积分器
-│   │   └── BackForwardRouter.swift           # 按 Bundle ID 分发的侧键路由
+│   │   ├── BackForwardRouter.swift           # 按 Bundle ID 分发的侧键路由
+│   │   ├── PeripheralClassifier.swift        # 外接键鼠 HID 接口归并与角色判定
+│   │   └── BatteryProtocol.swift             # 罗技 HID++ 2.0 与 Compx 2.4G 电量协议解析
 │   └── LiteMouse/                            # AppKit 菜单栏应用
 │       ├── main.swift                        # Accessory 模式入口
 │       ├── AppDelegate.swift                 # 菜单栏 UI、kqueue 配置热重载与权限监听
+│       ├── PeripheralMonitor.swift           # IOKit IONotificationPort 零轮询热插拔监测
+│       ├── PeripheralBatteryReader.swift     # 按需短连接无线键鼠电量与型号读取器
+│       ├── StatusIconRenderer.swift          # 动态外设点亮图标与百分比渲染器
 │       ├── EventTapController.swift          # 独立线程 CGEventTap（仅 3 类事件）
 │       ├── SmoothScrollAnimator.swift        # 按需启停的高刷帧同步定时器
 │       ├── EventSynthesizer.swift            # 原生导航手势、⌘[/⌘] 与连续滚动合成

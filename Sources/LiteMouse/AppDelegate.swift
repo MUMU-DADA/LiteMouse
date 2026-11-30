@@ -1,23 +1,35 @@
 import AppKit
 import Foundation
+import IOKit.hid
 import LiteMouseCore
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var config: LiteMouseConfig = ConfigStore.loadOrCreate()
     private var tapController: EventTapController!
+    private let peripheralMonitor = PeripheralMonitor()
     private var dirWatcher: DispatchSourceFileSystemObject?
     private var fileWatcher: DispatchSourceFileSystemObject?
     private var reloadWorkItem: DispatchWorkItem?
     private var activateObserver: NSObjectProtocol?
     private var terminateObserver: NSObjectProtocol?
     private var permissionTimer: Timer?
+    private weak var openKeyboardMenuItem: NSMenuItem?
+    private weak var openMouseMenuItem: NSMenuItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         tapController = EventTapController(config: config)
         tapController.onStatusChanged = { [weak self] _ in
             self?.updateStatusIcon()
         }
+        tapController.onMouseWakeActivity = { [weak self] in
+            self?.peripheralMonitor.refreshBatteries(minAgeSeconds: 2)
+        }
+        peripheralMonitor.onSnapshotChanged = { [weak self] _ in
+            self?.applyConfig()
+            self?.refreshOpenMenuPeripheralItems()
+        }
+        peripheralMonitor.start()
 
         setupStatusItem()
         observeWorkspaceApps()
@@ -31,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         permissionTimer = nil
         reloadWorkItem?.cancel()
         stopConfigWatchers()
+        peripheralMonitor.stop()
         let nc = NSWorkspace.shared.notificationCenter
         if let activateObserver { nc.removeObserver(activateObserver) }
         if let terminateObserver { nc.removeObserver(terminateObserver) }
@@ -47,20 +60,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateStatusIcon() {
         guard let button = statusItem?.button else { return }
-        let trusted = AXIsProcessTrusted()
-        let active = config.enabled && trusted && tapController.isTapActive
-        let symbolName: String
-        if !trusted {
-            symbolName = "exclamationmark.triangle"
-        } else if active {
-            symbolName = "computermouse.fill"
-        } else {
-            symbolName = "computermouse"
+        StatusIconRenderer.apply(
+            to: button,
+            trusted: AXIsProcessTrusted(),
+            enabled: config.enabled,
+            menuBarBattery: config.menuBarBattery,
+            tapActive: tapController.isTapActive,
+            peripherals: peripheralMonitor.snapshot
+        )
+    }
+
+    private func refreshOpenMenuPeripheralItems() {
+        let peripherals = peripheralMonitor.snapshot
+        if let kbItem = openKeyboardMenuItem {
+            kbItem.title = Self.makeKeyboardMenuTitle(peripherals)
         }
-        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "LiteMouse")
-        img?.isTemplate = true
-        button.image = img
-        button.appearsDisabled = !active && trusted
+        if let mouseItem = openMouseMenuItem {
+            mouseItem.title = Self.makeMouseMenuTitle(peripherals)
+        }
+    }
+
+    private static func makeKeyboardMenuTitle(_ peripherals: PeripheralSnapshot) -> String {
+        let kbLabel = peripherals.hasKeyboard
+            ? peripherals.keyboardItems.map(\.menuSummary).joined(separator: "、")
+            : "未接入"
+        return "⌨️ 键盘：\(kbLabel)"
+    }
+
+    private static func makeMouseMenuTitle(_ peripherals: PeripheralSnapshot) -> String {
+        let mouseLabel = peripherals.hasMouse
+            ? peripherals.mouseItems.map(\.menuSummary).joined(separator: "、")
+            : "未接入"
+        return "🖱️ 鼠标：\(mouseLabel)"
     }
 
     private func observeWorkspaceApps() {
@@ -85,7 +116,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func applyConfig() {
-        tapController.updateConfig(config)
+        let snap = peripheralMonitor.snapshot
+        let needsWakeProbe = snap.hasMouse && (snap.primaryMouseBattery == nil)
+        tapController.updateState(
+            config: config,
+            mouseConnected: snap.hasMouse,
+            needsBatteryWakeProbe: needsWakeProbe
+        )
         updateStatusIcon()
     }
 
@@ -94,19 +131,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         applyConfig()
     }
 
+    private var lastKnownTrusted: Bool = AXIsProcessTrusted()
+    private var lastKnownListenAccess: Bool = (IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted)
+
+    private static var hasHIDListenAccess: Bool {
+        IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
+    }
+
+    private func needsKeyboardListenPermission(_ snap: PeripheralSnapshot) -> Bool {
+        guard !Self.hasHIDListenAccess else { return false }
+        return snap.keyboardItems.contains { $0.vendorID == 0x3554 && $0.battery == nil }
+    }
+
     private func startPermissionRetryIfNeeded() {
-        guard !AXIsProcessTrusted() else { return }
+        let needAX = !AXIsProcessTrusted()
+        let needListen = needsKeyboardListenPermission(peripheralMonitor.snapshot)
+        guard needAX || needListen else { return }
         permissionTimer?.invalidate()
-        // Only polls while waiting for initial Accessibility grant; stops immediately once granted.
+        lastKnownTrusted = AXIsProcessTrusted()
+        lastKnownListenAccess = Self.hasHIDListenAccess
+
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] timer in
             guard let self else {
                 timer.invalidate()
                 return
             }
-            if AXIsProcessTrusted() {
+            let nowTrusted = AXIsProcessTrusted()
+            let nowListen = Self.hasHIDListenAccess
+            if nowTrusted != self.lastKnownTrusted || nowListen != self.lastKnownListenAccess {
+                self.lastKnownTrusted = nowTrusted
+                self.lastKnownListenAccess = nowListen
+                self.applyConfig()
+                self.peripheralMonitor.refreshBatteries(minAgeSeconds: 0)
+            }
+            if nowTrusted && (!self.needsKeyboardListenPermission(self.peripheralMonitor.snapshot) || nowListen) {
                 timer.invalidate()
                 self.permissionTimer = nil
-                self.applyConfig()
             }
         }
     }
@@ -191,12 +251,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let trusted = AXIsProcessTrusted()
         let hz = Int(SmoothScrollAnimator.currentMainDisplayRefreshHz().rounded())
+        let peripherals = peripheralMonitor.snapshot
 
         if !trusted {
             let warn = NSMenuItem(title: "⚠️ 需要「辅助功能」权限（点击前往授权）", action: #selector(requestAccessibility), keyEquivalent: "")
             warn.target = self
             menu.addItem(warn)
-            menu.addItem(.separator())
         } else {
             let modeText: String
             switch config.scroll.mode {
@@ -204,17 +264,86 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .smooth: modeText = "平滑滚动 (\(hz)Hz)"
             case .disabled: modeText = "滚轮未接管"
             }
-            let statusTitle = config.enabled ? "运行中 · \(modeText)" : "已暂停（已释放全部钩子）"
+
+            let statusTitle: String
+            if !config.enabled {
+                statusTitle = "⏸ 已暂停（已释放全部钩子）"
+            } else {
+                switch peripherals.indicatorState {
+                case .bothConnected:
+                    statusTitle = "🟢 无线键鼠已接入 · \(modeText)"
+                case .partial:
+                    if peripherals.hasMouse {
+                        statusTitle = "🟡 仅鼠标已接入 · \(modeText)"
+                    } else {
+                        statusTitle = "🟡 仅键盘已接入（鼠标钩子已自动挂起）"
+                    }
+                case .disconnected:
+                    statusTitle = "⚪ 未检测到外接键鼠（钩子已自动挂起）"
+                }
+            }
             let statusLine = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
             statusLine.isEnabled = false
             menu.addItem(statusLine)
-            menu.addItem(.separator())
         }
+
+        let kbItem = NSMenuItem(title: Self.makeKeyboardMenuTitle(peripherals), action: nil, keyEquivalent: "")
+        kbItem.isEnabled = false
+        menu.addItem(kbItem)
+        openKeyboardMenuItem = kbItem
+
+        if needsKeyboardListenPermission(peripherals) {
+            let grantListen = NSMenuItem(
+                title: "   ↳ 授权「输入监控」以读取此无线键盘电量…",
+                action: #selector(requestKeyboardBatteryAccess),
+                keyEquivalent: ""
+            )
+            grantListen.target = self
+            menu.addItem(grantListen)
+        }
+
+        let mouseItem = NSMenuItem(title: Self.makeMouseMenuTitle(peripherals), action: nil, keyEquivalent: "")
+        mouseItem.isEnabled = false
+        menu.addItem(mouseItem)
+        openMouseMenuItem = mouseItem
+
+        // Non-blocking live battery refresh when opening the menu (guaranteed mouse awake!)
+        peripheralMonitor.refreshBatteries(minAgeSeconds: 20)
+
+        menu.addItem(.separator())
 
         let enableItem = NSMenuItem(title: "启用 LiteMouse", action: #selector(toggleEnabled), keyEquivalent: "")
         enableItem.target = self
         enableItem.state = config.enabled ? .on : .off
         menu.addItem(enableItem)
+
+        // Submenu: menu bar battery display style
+        let batLabel: String
+        switch config.menuBarBattery {
+        case .both: batLabel = "接入设备图标 + 电量"
+        case .mouseOnly: batLabel = "仅鼠标图标 + 电量"
+        case .hidden: batLabel = "仅点亮图标（隐藏百分比）"
+        }
+        let batParent = NSMenuItem(title: "托盘显示样式：\(batLabel)", action: nil, keyEquivalent: "")
+        let batMenu = NSMenu()
+        let batChoices: [(String, MenuBarBatteryStyle, Int)] = [
+            ("按接入设备显示图标 + 电量（⌨ 100%  🖱 26%）", .both, 0),
+            ("仅显示鼠标图标 + 电量", .mouseOnly, 1),
+            ("仅显示点亮图标（隐藏电量数字）", .hidden, 2),
+        ]
+        for (title, style, tag) in batChoices {
+            let item = NSMenuItem(title: title, action: #selector(selectMenuBarBatteryStyle(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = tag
+            item.state = (config.menuBarBattery == style) ? .on : .off
+            batMenu.addItem(item)
+        }
+        batMenu.addItem(.separator())
+        let refreshBatItem = NSMenuItem(title: "立即刷新电量", action: #selector(manualRefreshBatteries), keyEquivalent: "")
+        refreshBatItem.target = self
+        batMenu.addItem(refreshBatItem)
+        batParent.submenu = batMenu
+        menu.addItem(batParent)
 
         menu.addItem(.separator())
 
@@ -316,9 +445,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startPermissionRetryIfNeeded()
     }
 
+    @objc private func requestKeyboardBatteryAccess() {
+        _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+            NSWorkspace.shared.open(url)
+        }
+        startPermissionRetryIfNeeded()
+    }
+
     @objc private func toggleEnabled() {
         config.enabled.toggle()
         saveAndApply()
+    }
+
+    @objc private func selectMenuBarBatteryStyle(_ sender: NSMenuItem) {
+        switch sender.tag {
+        case 0: config.menuBarBattery = .both
+        case 1: config.menuBarBattery = .mouseOnly
+        default: config.menuBarBattery = .hidden
+        }
+        saveAndApply()
+    }
+
+    @objc private func manualRefreshBatteries() {
+        peripheralMonitor.refreshBatteries(minAgeSeconds: 0)
     }
 
     @objc private func selectLinearScroll() {

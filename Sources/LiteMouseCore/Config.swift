@@ -19,6 +19,12 @@ public enum BackForwardFallback: String, Codable, Equatable, Sendable {
     case swipe
 }
 
+public enum MenuBarBatteryStyle: String, Codable, Equatable, Sendable {
+    case both
+    case mouseOnly
+    case hidden
+}
+
 public struct ScrollConfig: Codable, Equatable, Sendable {
     public var mode: ScrollMode
     public var verticalLines: Int
@@ -134,21 +140,25 @@ public struct BackForwardConfig: Codable, Equatable, Sendable {
 
 public struct LiteMouseConfig: Codable, Equatable, Sendable {
     public var enabled: Bool
+    public var menuBarBattery: MenuBarBatteryStyle
     public var scroll: ScrollConfig
     public var backForward: BackForwardConfig
 
     public static let `default` = LiteMouseConfig(
         enabled: true,
+        menuBarBattery: .both,
         scroll: .default,
         backForward: .default
     )
 
     public init(
         enabled: Bool = true,
+        menuBarBattery: MenuBarBatteryStyle = .both,
         scroll: ScrollConfig = .default,
         backForward: BackForwardConfig = .default
     ) {
         self.enabled = enabled
+        self.menuBarBattery = menuBarBattery
         self.scroll = scroll
         self.backForward = backForward
     }
@@ -158,6 +168,7 @@ public struct LiteMouseConfig: Codable, Equatable, Sendable {
         let d = LiteMouseConfig.default
         self.init(
             enabled: try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled,
+            menuBarBattery: try c.decodeIfPresent(MenuBarBatteryStyle.self, forKey: .menuBarBattery) ?? d.menuBarBattery,
             scroll: try c.decodeIfPresent(ScrollConfig.self, forKey: .scroll) ?? d.scroll,
             backForward: try c.decodeIfPresent(BackForwardConfig.self, forKey: .backForward) ?? d.backForward
         )

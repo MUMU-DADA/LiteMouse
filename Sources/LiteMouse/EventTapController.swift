@@ -7,8 +7,19 @@ import os
 final class EventTapController {
     private struct Snapshot {
         var config: LiteMouseConfig
+        var mouseConnected: Bool = true
+        var needsBatteryWakeProbe: Bool = false
         var frontmostBundleId: String?
         var pidBundleCache: [pid_t: String] = [:]
+    }
+
+    private final class TapSession {
+        unowned let controller: EventTapController
+        var swallowedButtons: Set<Int> = []
+
+        init(controller: EventTapController) {
+            self.controller = controller
+        }
     }
 
     private var lock = os_unfair_lock_s()
@@ -19,7 +30,6 @@ final class EventTapController {
     private var tapRunLoop: CFRunLoop?
     private var machPort: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
-    private var swallowedButtons: Set<Int> = []
     private var active = false
 
     private static let fieldAcceleratedDeltaAxis1 = CGEventField(rawValue: 176)!
@@ -28,6 +38,7 @@ final class EventTapController {
     private static let fieldRawDeltaAxis2 = CGEventField(rawValue: 177)!
 
     var onStatusChanged: ((Bool) -> Void)?
+    var onMouseWakeActivity: (() -> Void)?
 
     var isTapActive: Bool {
         os_unfair_lock_lock(&lock)
@@ -63,10 +74,22 @@ final class EventTapController {
     }
 
     func updateConfig(_ config: LiteMouseConfig) {
-        let needsTap = config.enabled && (config.scroll.mode != .disabled || config.backForward.mode != .disabled)
+        os_unfair_lock_lock(&lock)
+        let mouseConnected = snapshot.mouseConnected
+        let needsProbe = snapshot.needsBatteryWakeProbe
+        os_unfair_lock_unlock(&lock)
+        updateState(config: config, mouseConnected: mouseConnected, needsBatteryWakeProbe: needsProbe)
+    }
+
+    func updateState(config: LiteMouseConfig, mouseConnected: Bool, needsBatteryWakeProbe: Bool = false) {
+        let needsTap = config.enabled
+            && mouseConnected
+            && (config.scroll.mode != .disabled || config.backForward.mode != .disabled)
         os_unfair_lock_lock(&lock)
         let wasSmooth = snapshot.config.scroll.mode == .smooth
         snapshot.config = config
+        snapshot.mouseConnected = mouseConnected
+        snapshot.needsBatteryWakeProbe = needsBatteryWakeProbe
         os_unfair_lock_unlock(&lock)
 
         if wasSmooth && (!needsTap || config.scroll.mode != .smooth) {
@@ -171,7 +194,8 @@ final class EventTapController {
             | (1 << CGEventType.otherMouseDown.rawValue)
             | (1 << CGEventType.otherMouseUp.rawValue)
 
-        let userInfo = Unmanaged.passUnretained(self).toOpaque()
+        let session = TapSession(controller: self)
+        let userInfo = Unmanaged.passRetained(session).toOpaque()
         guard let port = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
@@ -181,11 +205,12 @@ final class EventTapController {
                 guard let refcon else {
                     return Unmanaged.passUnretained(event)
                 }
-                let controller = Unmanaged<EventTapController>.fromOpaque(refcon).takeUnretainedValue()
-                return controller.handleEvent(type: type, event: event)
+                let session = Unmanaged<TapSession>.fromOpaque(refcon).takeUnretainedValue()
+                return session.controller.handleEvent(type: type, event: event, session: session)
             },
             userInfo: userInfo
         ) else {
+            Unmanaged<TapSession>.fromOpaque(userInfo).release()
             os_unfair_lock_lock(&lock)
             tapThread = nil
             os_unfair_lock_unlock(&lock)
@@ -213,10 +238,10 @@ final class EventTapController {
         CGEvent.tapEnable(tap: port, enable: false)
         CFMachPortInvalidate(port)
         CFRunLoopRemoveSource(rl, source, .commonModes)
-        swallowedButtons.removeAll()
+        Unmanaged<TapSession>.fromOpaque(userInfo).release()
     }
 
-    private func handleEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    private func handleEvent(type: CGEventType, event: CGEvent, session: TapSession) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             os_unfair_lock_lock(&lock)
             let port = machPort
@@ -235,7 +260,17 @@ final class EventTapController {
         os_unfair_lock_lock(&lock)
         let cfg = snapshot.config
         let frontmost = snapshot.frontmostBundleId
+        let triggerWakeProbe = snapshot.needsBatteryWakeProbe
+        if triggerWakeProbe {
+            snapshot.needsBatteryWakeProbe = false
+        }
         os_unfair_lock_unlock(&lock)
+
+        if triggerWakeProbe {
+            DispatchQueue.main.async { [weak self] in
+                self?.onMouseWakeActivity?()
+            }
+        }
 
         guard cfg.enabled else {
             return Unmanaged.passUnretained(event)
@@ -247,7 +282,13 @@ final class EventTapController {
         case .otherMouseDown, .otherMouseUp:
             let targetPid = pid_t(event.getIntegerValueField(.eventTargetUnixProcessID))
             let bundleId = resolveBundleId(targetPid: targetPid, frontmostBundleId: frontmost)
-            return handleOtherMouse(type: type, event: event, config: cfg.backForward, targetBundleId: bundleId)
+            return handleOtherMouse(
+                type: type,
+                event: event,
+                config: cfg.backForward,
+                targetBundleId: bundleId,
+                session: session
+            )
         default:
             return Unmanaged.passUnretained(event)
         }
@@ -323,12 +364,13 @@ final class EventTapController {
         type: CGEventType,
         event: CGEvent,
         config: BackForwardConfig,
-        targetBundleId: String?
+        targetBundleId: String?,
+        session: TapSession
     ) -> Unmanaged<CGEvent>? {
         let buttonNumber = Int(event.getIntegerValueField(.mouseEventButtonNumber))
 
         if type == .otherMouseUp {
-            if swallowedButtons.remove(buttonNumber) != nil {
+            if session.swallowedButtons.remove(buttonNumber) != nil {
                 return nil
             }
             return Unmanaged.passUnretained(event)
@@ -344,11 +386,11 @@ final class EventTapController {
         case .passthrough:
             return Unmanaged.passUnretained(event)
         case .navigationSwipe(let dir):
-            swallowedButtons.insert(buttonNumber)
+            session.swallowedButtons.insert(buttonNumber)
             EventSynthesizer.postNavigationSwipe(dir)
             return nil
         case .cmdBracket(let dir):
-            swallowedButtons.insert(buttonNumber)
+            session.swallowedButtons.insert(buttonNumber)
             EventSynthesizer.postCommandBracket(dir)
             return nil
         }

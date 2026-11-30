@@ -4,7 +4,7 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PROJECT_DIR"
 
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.2.0}"
 UNIVERSAL="${UNIVERSAL:-1}"
 
 VERSION="$VERSION" UNIVERSAL="$UNIVERSAL" "$PROJECT_DIR/scripts/build-app.sh" release
